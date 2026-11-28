@@ -34,6 +34,10 @@ pub enum AppError {
     /// axum couldn't parse. Still rendered as `{"error": "..."}`.
     #[error("{1}")]
     Status(StatusCode, String),
+
+    /// The payment gateway failed. The message says how, for the log only.
+    #[error("{0}")]
+    Gateway(String),
 }
 
 impl From<JsonRejection> for AppError {
@@ -80,6 +84,13 @@ impl IntoResponse for AppError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Terjadi kesalahan pada server".to_string())
             }
             AppError::Status(status, msg) => (*status, msg.clone()),
+            AppError::Gateway(msg) => {
+                tracing::error!("{}", msg);
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "Layanan pembayaran sedang tidak dapat dihubungi. Coba lagi sebentar lagi.".to_string(),
+                )
+            }
         };
 
         let body = Json(json!({

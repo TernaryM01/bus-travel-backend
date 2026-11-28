@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
@@ -198,20 +197,15 @@ impl Midtrans {
             .header("Accept", "application/json")
             .json(&body)
             .send()
-            .await.map_err(|e| {
-            tracing::error!("Midtrans Snap request failed: {e}");
-            gateway_unavailable()
-        })?;
+            .await
+            .map_err(|e| gateway_unreachable("Snap create", &e))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            tracing::error!("Midtrans Snap returned {status}: {text}");
-            return Err(gateway_unavailable());
+            return Err(gateway_unexpected("Snap create", format!("{status}: {text}")));
         }
-        serde_json::from_str(&text).map_err(|e| {
-            tracing::error!("Unexpected Midtrans Snap response ({e}): {text}");
-            gateway_unavailable()
-        })
+        serde_json::from_str(&text)
+            .map_err(|e| gateway_unexpected("Snap create", format!("unreadable body ({e}): {text}")))
     }
 
     /// `None` if no payment method has been chosen yet.
@@ -224,18 +218,14 @@ impl Midtrans {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| {
-                tracing::error!("Midtrans status request failed: {e}");
-                gateway_unavailable()
-            })?;
+            .map_err(|e| gateway_unreachable("status", &e))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !status.is_success() {
-            tracing::error!("Midtrans status API returned {status}: {text}");
-            return Err(gateway_unavailable());
+            return Err(gateway_unexpected("status", format!("{status}: {text}")));
         }
 
         // An unknown order is HTTP 200 with status_code "404" in the body
@@ -247,14 +237,12 @@ impl Midtrans {
             Ok(c) if c.status_code == "404" => return Ok(None),
             Ok(_) => {}
             Err(e) => {
-                tracing::error!("Unexpected Midtrans status response ({e}): {text}");
-                return Err(gateway_unavailable());
+                return Err(gateway_unexpected("status", format!("unreadable body ({e}): {text}")));
             }
         }
-        serde_json::from_str(&text).map(Some).map_err(|e| {
-            tracing::error!("Unexpected Midtrans status response ({e}): {text}");
-            gateway_unavailable()
-        })
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| gateway_unexpected("status", format!("unreadable body ({e}): {text}")))
     }
 
     /// Stop a pending transaction. Whether it worked is read back with
@@ -268,13 +256,11 @@ impl Midtrans {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| {
-                tracing::error!("Midtrans expire request failed: {e}");
-                gateway_unavailable()
-            })?;
-        if response.status().is_server_error() {
-            tracing::error!("Midtrans expire returned {}", response.status());
-            return Err(gateway_unavailable());
+            .map_err(|e| gateway_unreachable("expire", &e))?;
+        let status = response.status();
+        if status.is_server_error() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(gateway_unexpected("expire", format!("{status}: {text}")));
         }
         Ok(())
     }
@@ -289,10 +275,7 @@ impl Midtrans {
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| {
-                tracing::error!("Midtrans Snap cancel request failed: {e}");
-                gateway_unavailable()
-            })?;
+            .map_err(|e| gateway_unreachable("Snap cancel", &e))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if status.is_success() {
@@ -312,8 +295,7 @@ impl Midtrans {
             // The page's own expiry has passed, so it can't start a payment anymore
             Ok(PageCancel::Closed)
         } else {
-            tracing::error!("Midtrans Snap cancel returned {status}: {text}");
-            Err(gateway_unavailable())
+            Err(gateway_unexpected("Snap cancel", format!("{status}: {text}")))
         }
     }
 
@@ -336,11 +318,22 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn gateway_unavailable() -> AppError {
-    AppError::Status(
-        StatusCode::BAD_GATEWAY,
-        "Layanan pembayaran sedang tidak dapat dihubungi. Coba lagi sebentar lagi.".to_string(),
-    )
+/// No reply at all. The causes are included: reqwest's own message only says
+/// that sending failed, not why (timeout, DNS, refused connection, ...).
+fn gateway_unreachable(call: &str, e: &reqwest::Error) -> AppError {
+    let mut detail = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        detail.push_str(": ");
+        detail.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    AppError::Gateway(format!("Midtrans unreachable ({call}): {detail}"))
+}
+
+/// A reply this client doesn't understand.
+fn gateway_unexpected(call: &str, detail: String) -> AppError {
+    AppError::Gateway(format!("Midtrans gave an unexpected reply ({call}): {detail}"))
 }
 
 #[cfg(test)]

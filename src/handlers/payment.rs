@@ -148,15 +148,26 @@ async fn stop_payment(state: &AppState, booking: &booking::Model, closed_as: Pay
     let (Some(order_id), Some(token)) = (booking.payment_order_id.as_deref(), booking.payment_token.as_deref()) else {
         return Err(AppError::Internal(format!("Pending booking {} has no Midtrans order", booking.id)));
     };
+    // What Midtrans said last, for the log if no definite answer comes
+    let mut last = String::new();
     for _ in 0..3 {
         match state.midtrans.transaction_status(order_id).await? {
-            Some(status) => match status.outcome() {
-                Outcome::Paid => return Ok(Final::Paid(status)),
-                Outcome::Expired => return Ok(Final::Closed(closed_as)),
-                Outcome::Rejected => return Ok(Final::Closed(PaymentStatus::Rejected)),
-                Outcome::Pending => state.midtrans.expire(order_id).await?,
-                Outcome::Ignore => break,
-            },
+            Some(status) => {
+                last = match &status.fraud_status {
+                    Some(fraud) => format!("transaction is {} (fraud status {fraud})", status.transaction_status),
+                    None => format!("transaction is {}", status.transaction_status),
+                };
+                match status.outcome() {
+                    Outcome::Paid => return Ok(Final::Paid(status)),
+                    Outcome::Expired => return Ok(Final::Closed(closed_as)),
+                    Outcome::Rejected => return Ok(Final::Closed(PaymentStatus::Rejected)),
+                    Outcome::Pending => {
+                        state.midtrans.expire(order_id).await?;
+                        last.push_str(", asked Midtrans to expire it");
+                    }
+                    Outcome::Ignore => break,
+                }
+            }
             // No payment method chosen yet: close the page, then make sure no
             // payment started in the meantime
             None => match state.midtrans.cancel_page(token).await? {
@@ -164,15 +175,17 @@ async fn stop_payment(state: &AppState, booking: &booking::Model, closed_as: Pay
                     if state.midtrans.transaction_status(order_id).await?.is_none() {
                         return Ok(Final::Closed(closed_as));
                     }
+                    last = "page closed, but a transaction had started".to_string();
                 }
-                PageCancel::TransactionInProgress => {}
+                PageCancel::TransactionInProgress => {
+                    last = "no transaction yet, but closing the page says one is in progress".to_string();
+                }
             },
         }
     }
-    Err(AppError::Status(
-        StatusCode::BAD_GATEWAY,
-        "Status pembayaran belum pasti. Coba lagi sebentar lagi.".to_string(),
-    ))
+    Err(AppError::Gateway(format!(
+        "Midtrans gave no definite answer for order {order_id}; last: {last}"
+    )))
 }
 
 /// Record Midtrans's answer, if the booking is still waiting for this order.

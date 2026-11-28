@@ -1,3 +1,4 @@
+use chrono::Utc;
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,12 @@ impl Model {
 
     pub fn is_paid(&self) -> bool {
         self.payment_status == PaymentStatus::Paid
+    }
+
+    /// The deadline to pay has passed. A pending booking then waits for Midtrans
+    /// to confirm it can't be paid anymore (or that it was paid).
+    pub fn payment_deadline_passed(&self, now: chrono::DateTime<Utc>) -> bool {
+        self.payment_expires_at.is_some_and(|d| d.with_timezone(&Utc) <= now)
     }
 }
 

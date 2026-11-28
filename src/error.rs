@@ -4,7 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -38,6 +38,17 @@ pub enum AppError {
     /// The payment gateway failed. The message says how, for the log only.
     #[error("{0}")]
     Gateway(String),
+
+    /// An error the client can act on rather than only show: besides the message,
+    /// the body has a machine-readable `code` and any `extra` fields, e.g.
+    /// `{"error": "Hanya tersisa 3 kursi", "code": "not_enough_seats", "seats_left": 3}`.
+    #[error("{message}")]
+    Coded {
+        status: StatusCode,
+        message: String,
+        code: &'static str,
+        extra: Map<String, Value>,
+    },
 }
 
 impl From<JsonRejection> for AppError {
@@ -63,6 +74,14 @@ impl From<PathRejection> for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        if let AppError::Coded { status, message, code, extra } = self {
+            let mut body = Map::new();
+            body.insert("error".to_string(), Value::String(message));
+            body.insert("code".to_string(), Value::String(code.to_string()));
+            body.extend(extra);
+            return (status, Json(Value::Object(body))).into_response();
+        }
+
         let (status, message) = match &self {
             AppError::Database(e) => {
                 // A conflict with a concurrent request is not a fault: the request
@@ -84,6 +103,7 @@ impl IntoResponse for AppError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Terjadi kesalahan pada server".to_string())
             }
             AppError::Status(status, msg) => (*status, msg.clone()),
+            AppError::Coded { .. } => unreachable!("handled above"),
             AppError::Gateway(msg) => {
                 tracing::error!("{}", msg);
                 (

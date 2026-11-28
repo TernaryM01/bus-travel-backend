@@ -1,5 +1,9 @@
+use chrono::{Duration, Utc};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
+
+/// Bookings close this long before departure
+pub const BOOKING_CUTOFF: Duration = Duration::hours(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
 #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "journey_status")]
@@ -28,6 +32,18 @@ pub struct Model {
     pub status: JourneyStatus,
     /// Rupiah; 0 = free
     pub price_per_seat: i64,
+}
+
+impl Model {
+    /// Departure is too close to book (or already past)
+    pub fn past_booking_cutoff(&self, now: chrono::DateTime<Utc>) -> bool {
+        self.departure_time.with_timezone(&Utc) <= now + BOOKING_CUTOFF
+    }
+
+    /// Still takes bookings: pickup hasn't started and departure isn't too close
+    pub fn takes_bookings(&self, now: chrono::DateTime<Utc>) -> bool {
+        self.status == JourneyStatus::Scheduled && !self.past_booking_cutoff(now)
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

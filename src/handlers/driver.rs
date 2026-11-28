@@ -7,18 +7,17 @@ use uuid::Uuid;
 use crate::extract::{Json, Path};
 use crate::entities::booking::{PaymentStatus, PickupStatus};
 use crate::entities::journey::JourneyStatus;
-use crate::entities::{booking, city, journey};
+use crate::entities::{booking, journey};
 use crate::error::{AppError, AppResult};
-use crate::handlers::shared::{self, JourneyPassengersResponse};
-use crate::handlers::traveller::CityInfo;
+use crate::handlers::shared::{self, Cities, JourneyDetail};
 use crate::utils::jwt::Claims;
 use crate::AppState;
 
 #[derive(Debug, Serialize)]
 pub struct DriverJourneyResponse {
     pub id: Uuid,
-    pub origin_city: CityInfo,
-    pub destination_city: CityInfo,
+    pub origin_city: String,
+    pub destination_city: String,
     pub departure_time: DateTime<Utc>,
     pub total_seats: i32,
     pub booked_seats: i32,
@@ -37,62 +36,66 @@ pub async fn my_journeys(
         .all(&state.db)
         .await?;
 
-    let cities = city::Entity::find().all(&state.db).await?;
+    let cities = Cities::load(&state.db).await?;
     let journey_ids: Vec<Uuid> = journeys.iter().map(|j| j.id).collect();
     let booked_seats = shared::booked_seats(&state.db, &journey_ids).await?;
 
-    let mut responses = Vec::new();
-    for j in journeys {
-        let origin = cities.iter().find(|c| c.id == j.origin_city_id);
-        let dest = cities.iter().find(|c| c.id == j.destination_city_id);
-
-        if origin.is_none() || dest.is_none() {
-            continue;
-        }
-
-        let origin = origin.unwrap();
-        let dest = dest.unwrap();
-
-        let booked = booked_seats.get(&j.id).copied().unwrap_or(0);
-
-        responses.push(DriverJourneyResponse {
-            id: j.id,
-            origin_city: CityInfo {
-                id: origin.id,
-                name: origin.name.clone(),
-                center_lat: origin.center_lat,
-                center_lng: origin.center_lng,
-                pickup_radius_km: origin.pickup_radius_km,
-                station_name: origin.station_name.clone(),
-                station_lat: origin.station_lat,
-                station_lng: origin.station_lng,
-            },
-            destination_city: CityInfo {
-                id: dest.id,
-                name: dest.name.clone(),
-                center_lat: dest.center_lat,
-                center_lng: dest.center_lng,
-                pickup_radius_km: dest.pickup_radius_km,
-                station_name: dest.station_name.clone(),
-                station_lat: dest.station_lat,
-                station_lng: dest.station_lng,
-            },
-            departure_time: j.departure_time.with_timezone(&Utc),
-            total_seats: j.total_seats,
-            booked_seats: booked,
-            status: j.status,
-        });
-    }
+    let responses = journeys
+        .into_iter()
+        .map(|j| {
+            Ok(DriverJourneyResponse {
+                id: j.id,
+                origin_city: cities.name(j.origin_city_id)?,
+                destination_city: cities.name(j.destination_city_id)?,
+                departure_time: j.departure_time.with_timezone(&Utc),
+                total_seats: j.total_seats,
+                booked_seats: booked_seats.get(&j.id).copied().unwrap_or(0),
+                status: j.status,
+            })
+        })
+        .collect::<AppResult<_>>()?;
 
     Ok(Json(responses))
 }
 
-/// Get passenger pickup points for a specific journey
-pub async fn journey_passengers(
+/// The destination city's drop-off station, where the driver ends the journey
+#[derive(Debug, Serialize)]
+pub struct Station {
+    pub name: String,
+    pub lat: f64,
+    pub lng: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PassengerUser {
+    pub name: String,
+}
+
+/// A paid booking on the journey: someone to pick up
+#[derive(Debug, Serialize)]
+pub struct Passenger {
+    pub id: Uuid,
+    pub user: PassengerUser,
+    pub seats: i32,
+    pub pickup_lat: f64,
+    pub pickup_lng: f64,
+    pub pickup_status: PickupStatus,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DriverJourneyDetailResponse {
+    #[serde(flatten)]
+    pub journey: JourneyDetail,
+    pub station: Station,
+    pub passengers: Vec<Passenger>,
+}
+
+/// One journey assigned to the driver, with its passengers and drop-off station
+pub async fn get_journey(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(journey_id): Path<Uuid>,
-) -> AppResult<Json<JourneyPassengersResponse>> {
+) -> AppResult<Json<DriverJourneyDetailResponse>> {
     // Verify the journey is assigned to this driver
     let journey = journey::Entity::find_by_id(journey_id)
         .one(&state.db)
@@ -105,7 +108,30 @@ pub async fn journey_passengers(
         ));
     }
 
-    Ok(Json(shared::journey_passengers(&state.db, journey).await?))
+    let cities = Cities::load(&state.db).await?;
+    let destination = cities.get(journey.destination_city_id)?;
+    let passengers = shared::journey_bookings(&state.db, journey.id, &[PaymentStatus::Paid])
+        .await?
+        .into_iter()
+        .map(|(b, user)| Passenger {
+            id: b.id,
+            user: PassengerUser { name: user.name },
+            seats: b.seats,
+            pickup_lat: b.pickup_lat,
+            pickup_lng: b.pickup_lng,
+            pickup_status: b.pickup_status,
+        })
+        .collect();
+
+    Ok(Json(DriverJourneyDetailResponse {
+        journey: shared::journey_detail(&journey, &cities)?,
+        station: Station {
+            name: destination.station_name.clone(),
+            lat: destination.station_lat,
+            lng: destination.station_lng,
+        },
+        passengers,
+    }))
 }
 
 // ============ Pickup Process ============

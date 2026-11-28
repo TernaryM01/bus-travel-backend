@@ -17,9 +17,9 @@ use bus_travel_backend::{
     config::Config,
     db,
     entities::user::{self, UserRole},
-    handlers::payment,
     middleware::rate_limit::create_global_governor,
     midtrans::Midtrans,
+    payment,
     routes,
 };
 

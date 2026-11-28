@@ -6,10 +6,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::extract::{Json, Path};
-use crate::handlers::shared::{self, JourneyPassengersResponse};
-use crate::handlers::traveller::CityInfo;
+use crate::handlers::shared::{self, Cities, JourneyDetail, PickupArea};
 use crate::entities::{booking, city, journey, user};
-use crate::entities::booking::PaymentStatus;
+use crate::entities::booking::{PaymentStatus, PickupStatus};
 use crate::entities::journey::JourneyStatus;
 use crate::entities::user::UserRole;
 use crate::error::{AppError, AppResult};
@@ -54,16 +53,15 @@ pub struct JourneyResponse {
     pub departure_time: DateTime<Utc>,
     pub total_seats: i32,
     pub booked_seats: i32,
-    pub driver: Option<DriverInfo>,
+    pub driver: Option<JourneyDriver>,
     pub status: JourneyStatus,
     pub price_per_seat: i64,
 }
 
 #[derive(Debug, Serialize)]
-pub struct DriverInfo {
+pub struct JourneyDriver {
     pub id: Uuid,
     pub name: String,
-    pub email: String,
 }
 
 // ============ City Management ============
@@ -79,27 +77,13 @@ pub struct UpdateStationRequest {
 const MAX_STATION_NAME_CHARS: usize = 100;
 
 /// List all cities
-pub async fn list_cities(State(state): State<AppState>) -> AppResult<Json<Vec<CityInfo>>> {
+pub async fn list_cities(State(state): State<AppState>) -> AppResult<Json<Vec<city::Model>>> {
     let cities = city::Entity::find()
         .order_by_asc(city::Column::Id)
         .all(&state.db)
         .await?;
 
-    let responses: Vec<CityInfo> = cities
-        .into_iter()
-        .map(|c| CityInfo {
-            id: c.id,
-            name: c.name,
-            center_lat: c.center_lat,
-            center_lng: c.center_lng,
-            pickup_radius_km: c.pickup_radius_km,
-            station_name: c.station_name,
-            station_lat: c.station_lat,
-            station_lng: c.station_lng,
-        })
-        .collect();
-
-    Ok(Json(responses))
+    Ok(Json(cities))
 }
 
 /// Change a city's drop-off station (name and location)
@@ -145,7 +129,7 @@ pub async fn list_journeys(State(state): State<AppState>) -> AppResult<Json<Vec<
         .order_by_asc(journey::Column::Id)
         .all(&state.db)
         .await?;
-    let cities = city::Entity::find().all(&state.db).await?;
+    let cities = Cities::load(&state.db).await?;
     let drivers = user::Entity::find()
         .filter(user::Column::Role.eq(UserRole::Driver))
         .all(&state.db)
@@ -153,42 +137,45 @@ pub async fn list_journeys(State(state): State<AppState>) -> AppResult<Json<Vec<
     let journey_ids: Vec<Uuid> = journeys.iter().map(|j| j.id).collect();
     let booked_seats = shared::booked_seats(&state.db, &journey_ids).await?;
 
-    let mut responses = Vec::new();
-    for j in journeys {
-        let origin = cities.iter().find(|c| c.id == j.origin_city_id);
-        let dest = cities.iter().find(|c| c.id == j.destination_city_id);
+    let responses = journeys
+        .into_iter()
+        .map(|j| {
+            let driver = j.driver_id.and_then(|did| {
+                drivers.iter().find(|d| d.id == did).map(|d| JourneyDriver {
+                    id: d.id,
+                    name: d.name.clone(),
+                })
+            });
 
-        let booked = booked_seats.get(&j.id).copied().unwrap_or(0);
-
-        let driver = j.driver_id.and_then(|did| {
-            drivers.iter().find(|d| d.id == did).map(|d| DriverInfo {
-                id: d.id,
-                name: d.name.clone(),
-                email: d.email.clone(),
+            Ok(JourneyResponse {
+                id: j.id,
+                origin_city: cities.name(j.origin_city_id)?,
+                destination_city: cities.name(j.destination_city_id)?,
+                departure_time: j.departure_time.with_timezone(&Utc),
+                total_seats: j.total_seats,
+                booked_seats: booked_seats.get(&j.id).copied().unwrap_or(0),
+                driver,
+                status: j.status,
+                price_per_seat: j.price_per_seat,
             })
-        });
-
-        responses.push(JourneyResponse {
-            id: j.id,
-            origin_city: origin.map(|c| c.name.clone()).unwrap_or_default(),
-            destination_city: dest.map(|c| c.name.clone()).unwrap_or_default(),
-            departure_time: j.departure_time.with_timezone(&Utc),
-            total_seats: j.total_seats,
-            booked_seats: booked,
-            driver,
-            status: j.status,
-            price_per_seat: j.price_per_seat,
-        });
-    }
+        })
+        .collect::<AppResult<_>>()?;
 
     Ok(Json(responses))
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreatedJourneyResponse {
+    /// The rest the client already knows: it's what it sent, with no bookings,
+    /// no driver and status Scheduled
+    pub id: Uuid,
 }
 
 /// Create a new journey (admin)
 pub async fn create_journey(
     State(state): State<AppState>,
     Json(payload): Json<CreateJourneyRequest>,
-) -> AppResult<StatusCode> {
+) -> AppResult<(StatusCode, Json<CreatedJourneyResponse>)> {
     // Validate cities
     let origin = city::Entity::find_by_id(payload.origin_city_id)
         .one(&state.db)
@@ -208,8 +195,9 @@ pub async fn create_journey(
 
     validate_price(payload.price_per_seat, state.config.max_price_per_seat)?;
 
+    let id = Uuid::new_v4();
     let journey = journey::ActiveModel {
-        id: Set(Uuid::new_v4()),
+        id: Set(id),
         origin_city_id: Set(payload.origin_city_id),
         destination_city_id: Set(payload.destination_city_id),
         departure_time: Set(payload.departure_time.into()),
@@ -221,7 +209,7 @@ pub async fn create_journey(
 
     journey.insert(&state.db).await?;
 
-    Ok(StatusCode::CREATED)
+    Ok((StatusCode::CREATED, Json(CreatedJourneyResponse { id })))
 }
 
 /// Update a journey (admin)
@@ -331,9 +319,13 @@ pub struct UserResponse {
     pub created_at: DateTime<Utc>,
 }
 
-/// List all users (admin)
-pub async fn list_all_users(State(state): State<AppState>) -> AppResult<Json<Vec<UserResponse>>> {
+/// List all users except the caller (admin), who can't change or delete their own account
+pub async fn list_all_users(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+) -> AppResult<Json<Vec<UserResponse>>> {
     let users = user::Entity::find()
+        .filter(user::Column::Id.ne(claims.sub))
         .order_by_asc(user::Column::CreatedAt)
         .order_by_asc(user::Column::Id)
         .all(&state.db)
@@ -359,7 +351,6 @@ pub struct DriverResponse {
     pub id: Uuid,
     pub email: String,
     pub name: String,
-    pub created_at: DateTime<Utc>,
 }
 
 /// List all drivers (admin)
@@ -377,7 +368,6 @@ pub async fn list_drivers(State(state): State<AppState>) -> AppResult<Json<Vec<D
             id: d.id,
             email: d.email,
             name: d.name,
-            created_at: d.created_at.with_timezone(&Utc),
         })
         .collect();
 
@@ -392,9 +382,18 @@ pub struct UpdateRoleRequest {
 
 pub async fn update_user_role(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(user_id): Path<Uuid>,
     Json(payload): Json<UpdateRoleRequest>,
 ) -> AppResult<StatusCode> {
+    // Like deleting it: changing their own role is only ever a mistake, and could
+    // leave the app with no admin
+    if user_id == claims.sub {
+        return Err(AppError::Forbidden(
+            "Anda tidak dapat mengubah role akun Anda sendiri".to_string(),
+        ));
+    }
+
     let user = user::Entity::find_by_id(user_id)
         .one(&state.db)
         .await?
@@ -473,18 +472,23 @@ pub async fn delete_user(
 #[derive(Debug, Serialize)]
 pub struct BookingInfo {
     pub id: Uuid,
-    pub journey_id: Uuid,
-    pub user_name: String,
-    pub user_email: String,
+    pub user: BookingUser,
+    /// Where the pickup point must be (for the traveller; an admin may move it anywhere)
+    pub pickup_area: PickupArea,
     pub seats: i32,
     pub pickup_lat: f64,
     pub pickup_lng: f64,
     pub created_at: DateTime<Utc>,
     pub payment_status: PaymentStatus,
     pub amount: i64,
-    pub paid_at: Option<DateTime<Utc>>,
     pub payment_method: Option<String>,
     pub payment_order_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BookingUser {
+    pub name: String,
+    pub email: String,
 }
 
 /// List all bookings (admin)
@@ -497,28 +501,32 @@ pub async fn list_all_bookings(
         .all(&state.db)
         .await?;
     let users = user::Entity::find().all(&state.db).await?;
+    let journeys = journey::Entity::find().all(&state.db).await?;
+    let cities = Cities::load(&state.db).await?;
 
-    let responses: Vec<BookingInfo> = bookings
-        .into_iter()
-        .map(|b| {
-            let user = users.iter().find(|u| u.id == b.user_id);
-            BookingInfo {
-                id: b.id,
-                journey_id: b.journey_id,
-                user_name: user.map(|u| u.name.clone()).unwrap_or_default(),
-                user_email: user.map(|u| u.email.clone()).unwrap_or_default(),
-                seats: b.seats,
-                pickup_lat: b.pickup_lat,
-                pickup_lng: b.pickup_lng,
-                created_at: b.created_at.with_timezone(&Utc),
-                payment_status: b.payment_status,
-                amount: b.amount,
-                paid_at: b.paid_at.map(|t| t.with_timezone(&Utc)),
-                payment_method: b.payment_method.clone(),
-                payment_order_id: b.payment_order_id.clone(),
-            }
-        })
-        .collect();
+    let mut responses = Vec::new();
+    for b in bookings {
+        let Some(journey) = journeys.iter().find(|j| j.id == b.journey_id) else {
+            continue;
+        };
+        let user = users.iter().find(|u| u.id == b.user_id);
+        responses.push(BookingInfo {
+            id: b.id,
+            user: BookingUser {
+                name: user.map(|u| u.name.clone()).unwrap_or_default(),
+                email: user.map(|u| u.email.clone()).unwrap_or_default(),
+            },
+            pickup_area: PickupArea::from(cities.get(journey.origin_city_id)?),
+            seats: b.seats,
+            pickup_lat: b.pickup_lat,
+            pickup_lng: b.pickup_lng,
+            created_at: b.created_at.with_timezone(&Utc),
+            payment_status: b.payment_status,
+            amount: b.amount,
+            payment_method: b.payment_method,
+            payment_order_id: b.payment_order_id,
+        });
+    }
 
     Ok(Json(responses))
 }
@@ -582,19 +590,105 @@ pub async fn update_booking(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ============ Journey Passengers (for admin view) ============
+// ============ One Journey (admin) ============
 
-/// Get passenger pickup points for a specific journey (admin)
-/// Unlike the driver version, this doesn't check if the admin is assigned to the journey
-pub async fn journey_passengers(
+/// A paid booking on the journey
+#[derive(Debug, Serialize)]
+pub struct AdminPassenger {
+    pub id: Uuid,
+    pub user: BookingUser,
+    pub seats: i32,
+    pub pickup_lat: f64,
+    pub pickup_lng: f64,
+    pub pickup_status: PickupStatus,
+    pub created_at: DateTime<Utc>,
+    pub amount: i64,
+    pub payment_method: Option<String>,
+}
+
+/// A booking still waiting for payment: it holds its seats until paid or ended
+#[derive(Debug, Serialize)]
+pub struct UnpaidBooking {
+    pub id: Uuid,
+    pub user: BookingUser,
+    pub seats: i32,
+    pub pickup_lat: f64,
+    pub pickup_lng: f64,
+    pub created_at: DateTime<Utc>,
+    pub amount: i64,
+    pub payment_expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminJourneyDetailResponse {
+    #[serde(flatten)]
+    pub journey: JourneyDetail,
+    /// Seats held by paid bookings and bookings waiting for payment
+    pub booked_seats: i32,
+    /// For moving a booking's pickup point
+    pub pickup_area: PickupArea,
+    pub passengers: Vec<AdminPassenger>,
+    pub unpaid_bookings: Vec<UnpaidBooking>,
+}
+
+/// Any journey, with its paid passengers and its bookings still waiting for payment
+/// (admin). Unlike the driver version, there is no assignment check
+pub async fn get_journey(
     State(state): State<AppState>,
     Path(journey_id): Path<Uuid>,
-) -> AppResult<Json<JourneyPassengersResponse>> {
-    // Get the journey
+) -> AppResult<Json<AdminJourneyDetailResponse>> {
     let journey = journey::Entity::find_by_id(journey_id)
         .one(&state.db)
         .await?
         .ok_or_else(|| AppError::NotFound("Perjalanan tidak ditemukan".to_string()))?;
 
-    Ok(Json(shared::journey_passengers(&state.db, journey).await?))
+    let cities = Cities::load(&state.db).await?;
+    let mut passengers = Vec::new();
+    let mut unpaid_bookings = Vec::new();
+    for (b, user) in shared::journey_bookings(
+        &state.db,
+        journey.id,
+        &[PaymentStatus::Paid, PaymentStatus::Pending],
+    )
+    .await?
+    {
+        let user = BookingUser { name: user.name, email: user.email };
+        let created_at = b.created_at.with_timezone(&Utc);
+        if b.is_paid() {
+            passengers.push(AdminPassenger {
+                id: b.id,
+                user,
+                seats: b.seats,
+                pickup_lat: b.pickup_lat,
+                pickup_lng: b.pickup_lng,
+                pickup_status: b.pickup_status,
+                created_at,
+                amount: b.amount,
+                payment_method: b.payment_method,
+            });
+        } else {
+            unpaid_bookings.push(UnpaidBooking {
+                id: b.id,
+                user,
+                seats: b.seats,
+                pickup_lat: b.pickup_lat,
+                pickup_lng: b.pickup_lng,
+                created_at,
+                amount: b.amount,
+                payment_expires_at: b.payment_expires_at.map(|t| t.with_timezone(&Utc)),
+            });
+        }
+    }
+
+    Ok(Json(AdminJourneyDetailResponse {
+        journey: shared::journey_detail(&journey, &cities)?,
+        booked_seats: shared::booked_seats(&state.db, &[journey.id])
+            .await?
+            .get(&journey.id)
+            .copied()
+            .unwrap_or(0),
+        pickup_area: PickupArea::from(cities.get(journey.origin_city_id)?),
+        passengers,
+        unpaid_bookings,
+    }))
 }

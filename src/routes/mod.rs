@@ -26,10 +26,9 @@ pub fn create_router(state: AppState) -> Router {
         .route("/google", post(auth::google_login))
         .layer(public_governor.clone());
 
-    // Public journey routes (list available journeys, cities)
+    // Public journey routes (list available journeys)
     let public_routes = Router::new()
         .route("/journeys", get(traveller::list_journeys))
-        .route("/journeys/{id}", get(traveller::get_journey))
         .layer(public_governor);
 
     // Admin routes (requires auth + admin role)
@@ -41,10 +40,10 @@ pub fn create_router(state: AppState) -> Router {
         // Journey management
         .route("/journeys", get(admin::list_journeys))
         .route("/journeys", post(admin::create_journey))
+        .route("/journeys/{id}", get(admin::get_journey))
         .route("/journeys/{id}", put(admin::update_journey))
         .route("/journeys/{id}", delete(admin::delete_journey))
         .route("/journeys/{id}/assign-driver", post(admin::assign_driver))
-        .route("/journeys/{id}/passengers", get(admin::journey_passengers))
         // User management
         .route("/users", get(admin::list_all_users))
         .route("/users/{id}", delete(admin::delete_user))
@@ -66,7 +65,7 @@ pub fn create_router(state: AppState) -> Router {
     // Rate limit: 500 / 2 requests per minute (5x base)
     let driver_routes = Router::new()
         .route("/journeys", get(driver::my_journeys))
-        .route("/journeys/{id}/passengers", get(driver::journey_passengers))
+        .route("/journeys/{id}", get(driver::get_journey))
         // Pickup process
         .route("/journeys/{id}/status", put(driver::update_journey_status))
         .route(

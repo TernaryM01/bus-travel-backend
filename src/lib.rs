@@ -6,6 +6,7 @@ pub mod extract;
 pub mod handlers;
 pub mod middleware;
 pub mod midtrans;
+pub mod payment;
 pub mod routes;
 pub mod utils;
 

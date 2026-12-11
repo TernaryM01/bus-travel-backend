@@ -76,6 +76,17 @@ pub struct UpdateStationRequest {
 /// Maximum station name length, matching the `station_name` column
 const MAX_STATION_NAME_CHARS: usize = 100;
 
+#[derive(Debug, Deserialize)]
+pub struct UpdatePickupAreaRequest {
+    pub center_lat: f64,
+    pub center_lng: f64,
+    pub pickup_radius_km: f64,
+}
+
+/// Largest pickup radius an admin can set. Only a guard against typos (500 for 5):
+/// the database merely requires the radius to be positive.
+const MAX_PICKUP_RADIUS_KM: f64 = 50.0;
+
 /// List all cities
 pub async fn list_cities(State(state): State<AppState>) -> AppResult<Json<Vec<city::Model>>> {
     let cities = city::Entity::find()
@@ -117,6 +128,44 @@ pub async fn update_city_station(
     active.station_name = Set(station_name.to_string());
     active.station_lat = Set(payload.station_lat);
     active.station_lng = Set(payload.station_lng);
+    active.update(&state.db).await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn validate_pickup_area(area: &UpdatePickupAreaRequest) -> AppResult<()> {
+    // `contains` and `>` are false for NaN, so those are refused too
+    if !(-90.0..=90.0).contains(&area.center_lat) || !(-180.0..=180.0).contains(&area.center_lng) {
+        return Err(AppError::BadRequest("Koordinat pusat kota tidak valid".to_string()));
+    }
+    if !(area.pickup_radius_km > 0.0 && area.pickup_radius_km <= MAX_PICKUP_RADIUS_KM) {
+        return Err(AppError::BadRequest(format!(
+            "Radius area jemput harus lebih dari 0 dan paling besar {} km",
+            MAX_PICKUP_RADIUS_KM
+        )));
+    }
+    Ok(())
+}
+
+/// Change a city's pickup area: the center and the radius around it that travellers
+/// can be picked up within. Takes effect for new bookings at once; bookings already
+/// made keep their pickup points, even if they now lie outside the area.
+pub async fn update_city_pickup_area(
+    State(state): State<AppState>,
+    Path(city_id): Path<i32>,
+    Json(payload): Json<UpdatePickupAreaRequest>,
+) -> AppResult<StatusCode> {
+    validate_pickup_area(&payload)?;
+
+    let city_record = city::Entity::find_by_id(city_id)
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Kota tidak ditemukan".to_string()))?;
+
+    let mut active: city::ActiveModel = city_record.into();
+    active.center_lat = Set(payload.center_lat);
+    active.center_lng = Set(payload.center_lng);
+    active.pickup_radius_km = Set(payload.pickup_radius_km);
     active.update(&state.db).await?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -691,4 +740,39 @@ pub async fn get_journey(
         passengers,
         unpaid_bookings,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(center_lat: f64, center_lng: f64, pickup_radius_km: f64) -> UpdatePickupAreaRequest {
+        UpdatePickupAreaRequest { center_lat, center_lng, pickup_radius_km }
+    }
+
+    #[test]
+    fn pickup_area_accepts_the_seeded_values_and_the_limits() {
+        assert!(validate_pickup_area(&area(-10.1836, 123.6257, 5.0)).is_ok());
+        assert!(validate_pickup_area(&area(-9.8684, 124.2861, 2.0)).is_ok());
+        assert!(validate_pickup_area(&area(-90.0, 180.0, MAX_PICKUP_RADIUS_KM)).is_ok());
+        assert!(validate_pickup_area(&area(90.0, -180.0, 0.1)).is_ok());
+    }
+
+    #[test]
+    fn pickup_area_refuses_bad_coordinates() {
+        assert!(validate_pickup_area(&area(90.1, 123.0, 5.0)).is_err());
+        assert!(validate_pickup_area(&area(-90.1, 123.0, 5.0)).is_err());
+        assert!(validate_pickup_area(&area(-10.0, 180.1, 5.0)).is_err());
+        assert!(validate_pickup_area(&area(-10.0, -180.1, 5.0)).is_err());
+        assert!(validate_pickup_area(&area(f64::NAN, 123.0, 5.0)).is_err());
+    }
+
+    #[test]
+    fn pickup_area_refuses_bad_radii() {
+        assert!(validate_pickup_area(&area(-10.0, 123.0, 0.0)).is_err());
+        assert!(validate_pickup_area(&area(-10.0, 123.0, -1.0)).is_err());
+        assert!(validate_pickup_area(&area(-10.0, 123.0, MAX_PICKUP_RADIUS_KM + 0.1)).is_err());
+        assert!(validate_pickup_area(&area(-10.0, 123.0, f64::NAN)).is_err());
+        assert!(validate_pickup_area(&area(-10.0, 123.0, f64::INFINITY)).is_err());
+    }
 }

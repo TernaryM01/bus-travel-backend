@@ -37,6 +37,7 @@ pub fn create_router(state: AppState) -> Router {
         // City management
         .route("/cities", get(admin::list_cities))
         .route("/cities/{id}/station", put(admin::update_city_station))
+        .route("/cities/{id}/pickup-area", put(admin::update_city_pickup_area))
         // Journey management
         .route("/journeys", get(admin::list_journeys))
         .route("/journeys", post(admin::create_journey))

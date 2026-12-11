@@ -210,11 +210,10 @@ See [API.md](./API.md) for complete API documentation.
 
 ## Cities
 
+The migrations seed these cities. Admins can change each city's center and pickup radius afterwards
+(`PUT /api/admin/cities/{id}/pickup-area`), so the table shows the initial values only.
+
 | City | Center Coordinates | Pickup Radius |
 |------|-------------------|---------------|
 | Kupang | -10.1836, 123.6257 | 5 km |
 | Soe | -9.8684, 124.2861 | 2 km |
-
-## License
-
-MIT

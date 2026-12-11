@@ -670,6 +670,38 @@ PUT /api/admin/cities/{id}/station
 
 ---
 
+### Update City Pickup Area
+
+Change a city's pickup area: the center point and the radius around it within which travellers
+can be picked up. All three fields are required.
+
+```
+PUT /api/admin/cities/{id}/pickup-area
+```
+
+**Request Body:**
+```json
+{
+  "center_lat": -10.1836,
+  "center_lng": 123.6257,
+  "pickup_radius_km": 5.0
+}
+```
+
+The change applies at once to the `pickup_area` of journeys leaving from this city and to the
+check on new bookings. Existing bookings keep their pickup points, even those that now lie outside
+the area.
+
+**Response:** `204 No Content`
+
+**Errors:**
+- `400 Bad Request`:
+  - Latitude outside -90 to 90, or longitude outside -180 to 180
+  - Radius not greater than 0, or greater than 50 km
+- `404 Not Found`: City not found
+
+---
+
 ### List All Journeys
 
 Returns all journeys with driver info, seat counts and prices. `booked_seats` counts paid
